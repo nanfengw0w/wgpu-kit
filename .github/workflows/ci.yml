@@ -37,7 +37,7 @@ jobs:
           tests/gpu/smoke.html
           tests/gpu/primitives.html
           tests/gpu/ngrid.html
-          tests/gpu/shared-device.html
+          "tests/gpu/shared-device.html?offscreen=1"
           --timeout=180000
       - name: Grid physics probes (SwiftShader WebGPU, lite)
         run: >-
@@ -55,6 +55,6 @@ jobs:
           tests/gpu/smoke.html
           tests/gpu/primitives.html
           tests/gpu/ngrid.html
-          tests/gpu/shared-device.html
+          "tests/gpu/shared-device.html?offscreen=1"
           "tests/gpu/grid-debug.html?lite=1"
           --timeout=1200000

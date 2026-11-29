@@ -21,12 +21,13 @@
 
     // Serialized into a module before the unmodified example module. Both import
     // the same library URL, so these class wrappers observe the real singleton.
-    function instrument(GpuContext, KitBuffer) {
+    function instrument(GpuContext, KitBuffer, offscreen) {
       const state = parent.__sharedDeviceProbe = {
         trace: [], errors: [], frames: [], submissions: [], copies: [],
         devices: 0, reads: 0, now: 0,
       };
       const groups = new WeakMap(), commands = new WeakMap();
+      const renderTargets = new WeakMap();
       const wrap = (object, name, factory) => {
         const original = object[name];
         object[name] = factory(original);
@@ -59,7 +60,7 @@
         state.trace.push('request-adapter');
         const adapter = await original.apply(this, args);
         if (!adapter) return adapter;
-        parent.__adapter = [adapter.info?.vendor, adapter.info?.description].filter(Boolean).join(' / ');
+        parent.__adapter = [adapter.info?.vendor, adapter.info?.architecture, adapter.info?.description].filter(Boolean).join(' / ');
         wrap(adapter, 'requestDevice', requestDevice => async function(...options) {
           state.trace.push('request-device');
           const device = await requestDevice.apply(this, options);
@@ -112,13 +113,31 @@
       wrap(GPUCanvasContext.prototype, 'configure', configure => function(descriptor) {
         state.format = descriptor.format;
         state.canvasDevice = descriptor.device;
+        const usage = (descriptor.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC;
+        // Headless Linux SwiftShader can render/read textures even when canvas presentation fails.
+        // Substitute only the presentation target and keep the example's compute and render passes.
+        if (offscreen) {
+          renderTargets.get(this)?.destroy();
+          renderTargets.set(this, descriptor.device.createTexture({
+            size: [this.canvas.width, this.canvas.height],
+            format: descriptor.format,
+            usage,
+          }));
+          return;
+        }
         return configure.call(this, {
           ...descriptor,
-          usage: (descriptor.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+          usage,
         });
       });
       wrap(GPUCanvasContext.prototype, 'getCurrentTexture', get => function() {
-        return state.texture = get.call(this);
+        return state.texture = renderTargets.get(this) ?? get.call(this);
+      });
+      wrap(GPUCanvasContext.prototype, 'unconfigure', unconfigure => function() {
+        const target = renderTargets.get(this);
+        if (!target) return unconfigure.call(this);
+        target.destroy();
+        renderTargets.delete(this);
       });
 
       document.addEventListener('wgpu-kit-frame', event => {
@@ -166,7 +185,9 @@
     }
 
     async function main() {
-      const exampleUrl = new URL(new URLSearchParams(location.search).get('example') || '/docs/examples/shared-device.html', location.href);
+      const params = new URLSearchParams(location.search);
+      const offscreen = params.get('offscreen') === '1';
+      const exampleUrl = new URL(params.get('example') || '/docs/examples/shared-device.html', location.href);
       if (exampleUrl.origin !== location.origin) throw new Error('The example URL must be same-origin');
       const response = await fetch(exampleUrl);
       if (!response.ok) throw new Error(`Example request failed: ${response.status}`);
@@ -179,7 +200,7 @@
       const injection = source.createElement('script');
       injection.type = 'module';
       const libraryUrl = new URL('../../dist/index.js', exampleUrl);
-      injection.textContent = `import { GpuContext, Buffer as KitBuffer } from ${JSON.stringify(libraryUrl.href)};\n(${instrument.toString()})(GpuContext, KitBuffer);`;
+      injection.textContent = `import { GpuContext, Buffer as KitBuffer } from ${JSON.stringify(libraryUrl.href)};\n(${instrument.toString()})(GpuContext, KitBuffer, ${offscreen});`;
       productModule.before(injection);
       iframe.srcdoc = '<!doctype html>\n' + source.documentElement.outerHTML;
 
@@ -219,7 +240,8 @@
           pixelDetails.push(`${copy.frame}@${pixel.x},${pixel.y}: ${pixel.rgba.join('/')} expected ${expected.join('/')}`);
         }
       }
-      report('shared-device-render-pixels', pixelsCorrect, state.format + '; ' + pixelDetails.join('; '));
+      const target = offscreen ? 'offscreen texture' : 'canvas';
+      report('shared-device-render-pixels', pixelsCorrect, `${target} (${state.format}); ${pixelDetails.join('; ')}`);
       report('shared-device-multiple-frames', framesBeforeStop >= 4 && state.frames.every((entry, i) => entry.frame === i + 1 && entry.submits === entry.frame)
         && state.reads === 0, `${framesBeforeStop} consecutive frames, one product submit each, ${state.reads} kit CPU readbacks`);
       report('shared-device-stop', canvas.dataset.state === 'stopped' && Number(canvas.dataset.frames) === framesBeforeStop
